@@ -1,0 +1,44 @@
+# Super Mario Bros. Deluxe in gambatte prints its May 1999 calendar on the
+# printer over the gb-sio cable: TOY BOX, the calendar, A, Print. The save
+# comes in the middle of the image going over the cable. Then the cable is
+# pulled and plugged back in and the calendar printed again, and both
+# consoles are reset.
+#
+# Binds gambatte (gambatte_libretro.so with link interface v1), smbdx
+# (Super Mario Bros. Deluxe (USA, Europe) (Rev 2).gbc) and gbprinter:
+#
+#   make -C ~/ra/samples/link/harness proof PROOF=$PWD/tests/link/smbdx_print.scn \
+#      BIND='gambatte=/abs/gambatte_libretro.so smbdx=/abs/smbdx.gbc gbprinter=/abs/gbprinter_libretro.so'
+#
+# The printer's system RAM is its 8 KiB of image RAM; its video RAM is the
+# paper, line n's 160 grey dots at (n % 4096) * 160. Line 16 is the calendar's
+# dark title bar (dot 80 burned to grey 43); line 24 dot 10 is a mid grey 149.
+console 0 core=gambatte rom=smbdx
+console 1 core=gbprinter
+option 0 gambatte_gb_link_mode Link Cable
+option 0 gambatte_gb_bootloader disabled
+input 0 0 smbdx_print_c0.inp
+0 cable 0:0 1:0
+# On the calendar, before Print: nothing received, no paper.
+1300 expect 1 system 4000 0
+1300 expect 1 video 2640 0
+# The image is going over the cable.
+1395 save mid
+1395 checkpoint in_flight
+# The tiles are in the printer's RAM and the calendar is on the paper.
+2100 checkpoint printed
+2100 expect 1 system 4000 255
+2100 expect 1 video 2640 43
+2100 expect 1 video 3850 149
+2150 uncable 0:0
+2200 cable 0:0 1:0
+# Printed again after the cable came back: the second calendar's title bar,
+# 208 lines further down the paper.
+3100 checkpoint printed2
+3100 expect 1 video 35920 43
+# Switched off and on, the printer's RAM is clear and the paper still there.
+3150 reset 1
+3160 expect 1 system 4000 0
+3160 expect 1 video 35920 43
+3200 reset 0
+3400 end

@@ -1,0 +1,34 @@
+# Console 0, Super Mario Bros. Deluxe: frame, joypad mask (hex)
+# START on the title screen.
+500 0008
+504 0000
+# DOWN three times to RECORDS, RIGHT twice to TOY BOX, A.
+620 0020
+624 0000
+650 0020
+654 0000
+680 0020
+684 0000
+710 0080
+714 0000
+740 0080
+744 0000
+770 0100
+774 0000
+# The calendar.
+980 0100
+984 0000
+# A for its menu, RIGHT to Print, A.
+1280 0100
+1284 0000
+1320 0080
+1324 0000
+1350 0100
+1354 0000
+# After the cable is back: A, RIGHT to Print, A.
+2260 0100
+2264 0000
+2300 0080
+2304 0000
+2330 0100
+2334 0000
