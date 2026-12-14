@@ -531,16 +531,29 @@ static bool RETRO_CALLCONV mock_environ(unsigned cmd, void *data)
 }
 
 static unsigned frame_w, frame_h, frames_sent, frames_duped;
+static int last_null, have_frame;
+static unsigned null_twice; /* two frames in a row with no picture */
 static uint32_t frame_px[(GBP_STRIP_MAX + 1) * GBP_WIDTH];
 static void RETRO_CALLCONV mock_video(const void *data, unsigned w, unsigned h, size_t pitch)
 {
    (void)pitch;
    if (!data)
    {
+      if (last_null)
+         null_twice++;
+      last_null = 1;
+      frames_duped++;
+      return;
+   }
+   last_null = 0;
+   /* The same picture again after a dupe counts as a dupe. */
+   if (have_frame && w == frame_w && h == frame_h && memcmp(frame_px, data, (size_t)w * h * 4) == 0)
+   {
       frames_duped++;
       return;
    }
    frames_sent++;
+   have_frame = 1;
    frame_w = w;
    frame_h = h;
    memcpy(frame_px, data, (size_t)w * h * 4);
@@ -778,6 +791,7 @@ static void test_core_on_the_wire(uint64_t spacing)
       free(b);
    }
 
+   CHECK(null_twice == 0, "%u times two frames in a row passed no picture", null_twice);
    retro_unload_game();
    retro_deinit();
 }
@@ -942,14 +956,22 @@ static void test_core_window_frames(void)
    run_seen(4, 1);
    CHECK(room_whole(&bad), "after the tear line %u is missing or wrong", bad);
 
-   /* A savestate: the frontend is sent the strip again from the top. */
+   /* A savestate: the first frame after a load gives a picture, never a
+    * dupe, and it is the one the state was saved showing. */
    n = retro_serialize_size();
    state = malloc(n);
    CHECK(retro_serialize(state, n), "serialize failed");
-   CHECK(retro_unserialize(state, n), "unserialize failed");
-   frames_sent = 0;
-   run_frames(1);
-   CHECK(frames_sent == 1, "a loaded state was not sent");
+   {
+      uint32_t before[1 + WINDOW_LINES][GBP_WIDTH];
+      memcpy(before, frame_px, sizeof(before));
+      CHECK(retro_unserialize(state, n), "unserialize failed");
+      last_null = 1;
+      frames_sent = 0;
+      have_frame = 0;
+      run_frames(1);
+      CHECK(frames_sent == 1 && !last_null, "a loaded state passed no picture");
+      CHECK(memcmp(before, frame_px, sizeof(before)) == 0, "a loaded state showed another picture");
+   }
    free(state);
 
    /* Back to whole frames: the strip itself, as an older frontend asks. */
@@ -961,6 +983,7 @@ static void test_core_window_frames(void)
    CHECK(printer.strip_limit == GBP_STRIP_MAX, "whole frames left the long limit (%u)", printer.strip_limit);
 
    mock_frames = NULL;
+   CHECK(null_twice == 0, "%u times two frames in a row passed no picture", null_twice);
    retro_unload_game();
    retro_deinit();
 }

@@ -124,6 +124,22 @@ static link_state wire;
 
 #define STATE_MAGIC 0x52504247u /* "GBPR" */
 
+/* The picture the frontend was last given, and what decides the next. In the
+ * savestate, so that the frames after a load show what they showed the first
+ * time: the picture is the console's output, like its sound. */
+typedef struct shown_state
+{
+   uint32_t any;           /* a picture has been given since the game loaded */
+   uint32_t window;        /* it is a window frame (OPT_FRAMES) */
+   uint32_t from, to;      /* its lines, numbered as printer.h's */
+   uint32_t hdr_first;     /* a window's header: the strip when it was sent */
+   uint32_t hdr_end;
+   uint32_t serial;        /* strip_serial when it was sent */
+   uint32_t frames_since;  /* frames since it was sent */
+   uint32_t duped;         /* the last frame passed no picture */
+   uint32_t win_first, win_end, win_sweep, win_hold;  /* the window sweep */
+} shown_state;
+
 typedef struct core_state
 {
    uint32_t magic;
@@ -134,6 +150,7 @@ typedef struct core_state
    link_state wire;
    gbp_sound sound;
    gbp_printer printer;
+   shown_state shown;
 } core_state;
 
 static gbp_printer printer;
@@ -150,15 +167,17 @@ static retro_input_state_t input_state_cb;
 static retro_log_printf_t log_cb;
 
 static uint32_t framebuffer[GBP_STRIP_MAX * GBP_WIDTH];
-static uint32_t sent_serial;
-static int sent_any;
 /* The paper is sent at most every PRESENT_EVERY frames while it grows: a strip
  * of thousands of lines is megabytes a frame to upload, and two or three lines
- * at a time (a third of a millimeter) is not seen. A tear goes at once. Not
- * in the savestate: what the frontend is shown is not the printer's state. */
+ * at a time (a third of a millimeter) is not seen. A tear goes at once. A frame
+ * with nothing new passes no picture (a dupe), but never two in a row: the
+ * second gives the same picture again, so a frontend that keeps a picture only
+ * over one dupe always has one. */
 #define PRESENT_EVERY 4
-static unsigned sent_lines;
-static unsigned frames_since_sent;
+static shown_state shown;
+/* Set by a load: the frontend has no picture of the loaded state, so the next
+ * dupe gives the picture instead. Changes nothing else. */
+static int reshow;
 
 /* How the paper is sent, the core option OPT_FRAMES. "whole": the strip, every
  * line of it, one row a line (at most GBP_STRIP_MAX). What every frontend got
@@ -190,9 +209,6 @@ static unsigned frames_since_sent;
 #define WINDOW_FORMAT 1u
 #define TEAR_MOD 32767u
 static int window_frames;
-static int win_any;
-static uint32_t win_first, win_end, win_sweep;
-static unsigned win_hold;
 
 static void log_msg(enum retro_log_level level, const char *fmt, ...)
 {
@@ -433,97 +449,39 @@ static void link_detach(void)
 /* Video                                                                     */
 /* ------------------------------------------------------------------------ */
 
-static void send_window(uint32_t from, uint32_t to)
+/* Draw the picture `shown` describes and give it to the frontend. */
+static void show(void)
 {
-   uint32_t *hdr = framebuffer;
-   unsigned rows = to - from, y, x;
+   unsigned rows = shown.to - shown.from, y, x;
 
-   memset(hdr, 0, GBP_WIDTH * sizeof(uint32_t));
-   hdr[0] = WINDOW_MAGIC;
-   hdr[1] = WINDOW_FORMAT;
-   hdr[2] = printer.strip_first & 0xFFFFFFu;
-   hdr[3] = printer.strip_first >> 24;
-   hdr[4] = printer.strip_end & 0xFFFFFFu;
-   hdr[5] = printer.strip_end >> 24;
-   hdr[6] = from & 0xFFFFFFu;
-   hdr[7] = from >> 24;
-   hdr[8] = rows;
-   for (y = 0; y < WINDOW_LINES; y++)
+   if (shown.window)
    {
-      uint32_t *dst = framebuffer + (size_t)(1 + y) * GBP_WIDTH;
-      if (y >= rows)
+      uint32_t *hdr = framebuffer;
+      memset(hdr, 0, GBP_WIDTH * sizeof(uint32_t));
+      hdr[0] = WINDOW_MAGIC;
+      hdr[1] = WINDOW_FORMAT;
+      hdr[2] = shown.hdr_first & 0xFFFFFFu;
+      hdr[3] = shown.hdr_first >> 24;
+      hdr[4] = shown.hdr_end & 0xFFFFFFu;
+      hdr[5] = shown.hdr_end >> 24;
+      hdr[6] = shown.from & 0xFFFFFFu;
+      hdr[7] = shown.from >> 24;
+      hdr[8] = rows;
+      for (y = 0; y < WINDOW_LINES; y++)
       {
-         for (x = 0; x < GBP_WIDTH; x++)
-            dst[x] = 0x00FFFFFFu;
-         continue;
-      }
-      {
-         const uint8_t *src = gbp_line(&printer, from + y);
+         uint32_t *dst = framebuffer + (size_t)(1 + y) * GBP_WIDTH;
+         const uint8_t *src = y < rows ? gbp_line(&printer, shown.from + y) : NULL;
          for (x = 0; x < GBP_WIDTH; x++)
          {
-            uint32_t g = src[x];
+            uint32_t g = src ? src[x] : 0xFF;
             dst[x] = (g << 16) | (g << 8) | g;
          }
       }
-   }
-   video_cb(framebuffer, GBP_WIDTH, 1 + WINDOW_LINES, GBP_WIDTH * sizeof(uint32_t));
-}
-
-static void present_window(void)
-{
-   uint32_t first = printer.strip_first, end = printer.strip_end;
-   /* The oldest line still here to send. */
-   uint32_t floor = end - first > GBP_RING ? end - GBP_RING : first;
-
-   if (!win_any || first != win_first || end != win_end)
-   {
-      uint32_t from = end - floor > WINDOW_LINES ? end - WINDOW_LINES : floor;
-      win_any = 1;
-      win_first = first;
-      win_end = end;
-      win_sweep = from;
-      win_hold = SWEEP_HOLD - 1;
-      send_window(from, end);
-      return;
-   }
-   if (win_hold > 0)
-      win_hold--;
-   else if (win_sweep > floor)
-   {
-      uint32_t from = win_sweep - floor > WINDOW_LINES ? win_sweep - WINDOW_LINES : floor;
-      send_window(from, win_sweep);
-      win_sweep = from;
-      win_hold = SWEEP_HOLD - 1;
-      return;
-   }
-   video_cb(NULL, GBP_WIDTH, 1 + WINDOW_LINES, GBP_WIDTH * sizeof(uint32_t));
-}
-
-static void present(void)
-{
-   uint32_t total = gbp_strip_lines(&printer);
-   unsigned lines = total > GBP_STRIP_MAX ? GBP_STRIP_MAX : total;
-   unsigned y, x;
-
-   if (window_frames)
-   {
-      present_window();
+      video_cb(framebuffer, GBP_WIDTH, 1 + WINDOW_LINES, GBP_WIDTH * sizeof(uint32_t));
       return;
    }
 
-   frames_since_sent++;
-   if (sent_any && (sent_serial == printer.strip_serial
-         || (lines >= sent_lines && frames_since_sent < PRESENT_EVERY)))
-   {
-      video_cb(NULL, GBP_WIDTH, sent_lines ? sent_lines : 1, GBP_WIDTH * sizeof(uint32_t));
-      return;
-   }
-   sent_any = 1;
-   sent_serial = printer.strip_serial;
-   sent_lines = lines;
-   frames_since_sent = 0;
-
-   if (lines == 0)
+   if (rows == 0)
    {
       /* No paper out. A 1x1 frame says so unmistakably: a strip, however short,
        * is always 160 dots wide. */
@@ -532,9 +490,9 @@ static void present(void)
       return;
    }
 
-   for (y = 0; y < lines; y++)
+   for (y = 0; y < rows; y++)
    {
-      const uint8_t *src = gbp_strip_row(&printer, total - lines + y);
+      const uint8_t *src = gbp_line(&printer, shown.from + y);
       uint32_t *dst = framebuffer + (size_t)y * GBP_WIDTH;
       for (x = 0; x < GBP_WIDTH; x++)
       {
@@ -542,7 +500,91 @@ static void present(void)
          dst[x] = (g << 16) | (g << 8) | g;
       }
    }
-   video_cb(framebuffer, GBP_WIDTH, lines, GBP_WIDTH * sizeof(uint32_t));
+   video_cb(framebuffer, GBP_WIDTH, rows, GBP_WIDTH * sizeof(uint32_t));
+}
+
+/* Give a new picture: lines [from, to). */
+static void show_new(int window, uint32_t from, uint32_t to)
+{
+   shown.any = 1;
+   shown.window = (uint32_t)window;
+   shown.from = from;
+   shown.to = to;
+   shown.hdr_first = printer.strip_first;
+   shown.hdr_end = printer.strip_end;
+   shown.serial = printer.strip_serial;
+   shown.frames_since = 0;
+   shown.duped = 0;
+   show();
+}
+
+/* Nothing new: a dupe, or the same picture again after one. */
+static void show_dupe(void)
+{
+   if (shown.duped || reshow)
+      show();
+   else if (shown.window)
+      video_cb(NULL, GBP_WIDTH, 1 + WINDOW_LINES, GBP_WIDTH * sizeof(uint32_t));
+   else
+      video_cb(NULL, shown.to > shown.from ? GBP_WIDTH : 1, shown.to > shown.from ? shown.to - shown.from : 1,
+         GBP_WIDTH * sizeof(uint32_t));
+   shown.duped = !shown.duped;
+}
+
+static void present_window(void)
+{
+   uint32_t first = printer.strip_first, end = printer.strip_end;
+   /* The oldest line still here to send. */
+   uint32_t floor = end - first > GBP_RING ? end - GBP_RING : first;
+
+   if (!shown.any || !shown.window || first != shown.win_first || end != shown.win_end)
+   {
+      uint32_t from = end - floor > WINDOW_LINES ? end - WINDOW_LINES : floor;
+      shown.win_first = first;
+      shown.win_end = end;
+      shown.win_sweep = from;
+      shown.win_hold = SWEEP_HOLD - 1;
+      show_new(1, from, end);
+      return;
+   }
+   if (shown.win_hold > 0)
+      shown.win_hold--;
+   else if (shown.win_sweep > floor)
+   {
+      uint32_t from = shown.win_sweep - floor > WINDOW_LINES ? shown.win_sweep - WINDOW_LINES : floor;
+      uint32_t to = shown.win_sweep;
+      shown.win_sweep = from;
+      shown.win_hold = SWEEP_HOLD - 1;
+      show_new(1, from, to);
+      return;
+   }
+   show_dupe();
+}
+
+static void present(void)
+{
+   uint32_t total = gbp_strip_lines(&printer);
+   unsigned lines = total > GBP_STRIP_MAX ? GBP_STRIP_MAX : total;
+
+   /* A picture whose lines the ring has since written over cannot be given
+    * again: give a new one. */
+   if (shown.any && printer.strip_end - shown.from > GBP_RING)
+      shown.any = 0;
+
+   if (window_frames)
+   {
+      present_window();
+      reshow = 0;
+      return;
+   }
+
+   shown.frames_since++;
+   if (shown.any && !shown.window && (shown.serial == printer.strip_serial
+         || (lines >= shown.to - shown.from && shown.frames_since < PRESENT_EVERY)))
+      show_dupe();
+   else
+      show_new(0, printer.strip_end - lines, printer.strip_end);
+   reshow = 0;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -578,8 +620,7 @@ static void read_options(void)
    if (window != window_frames)
    {
       window_frames = window;
-      sent_any = 0;
-      win_any = 0;
+      shown.any = 0;
    }
    printer.strip_limit = window_frames ? GBP_STRIP_LONG : GBP_STRIP_MAX;
 }
@@ -715,8 +756,8 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
    gbp_sound_init(&sound);
    memset(&wire, 0, sizeof(wire));
    prev_tear = 0;
-   sent_any = 0;
-   win_any = 0;
+   memset(&shown, 0, sizeof(shown));
+   reshow = 0;
    read_options();
    link_attach();
    return true;
@@ -755,6 +796,7 @@ RETRO_API bool retro_serialize(void *data, size_t size)
    s->wire = wire;
    s->sound = sound;
    s->printer = printer;
+   s->shown = shown;
    return true;
 }
 
@@ -768,8 +810,8 @@ RETRO_API bool retro_unserialize(const void *data, size_t size)
    wire = s->wire;
    sound = s->sound;
    printer = s->printer;
-   sent_any = 0;
-   win_any = 0;
+   shown = s->shown;
+   reshow = 1;
    return true;
 }
 
