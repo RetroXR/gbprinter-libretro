@@ -823,14 +823,33 @@ RETRO_API void retro_cheat_set(unsigned index, bool enabled, const char *code)
    (void)code;
 }
 
+/* System RAM is the printer's own 8 KiB, where the Game Boy's tiles wait for
+ * PRINT. Video RAM is the paper: line n's dots at (n % GBP_RING) * GBP_WIDTH,
+ * one grey byte a dot, for the newest GBP_RING lines. Read-only views of the
+ * state; a frontend or a test reads what came over the cable and what came
+ * out of the slot. */
 RETRO_API void *retro_get_memory_data(unsigned id)
 {
-   (void)id;
-   return NULL;
+   switch (id)
+   {
+   case RETRO_MEMORY_SYSTEM_RAM:
+      return printer.buffer;
+   case RETRO_MEMORY_VIDEO_RAM:
+      return printer.strip;
+   default:
+      return NULL;
+   }
 }
 
 RETRO_API size_t retro_get_memory_size(unsigned id)
 {
-   (void)id;
-   return 0;
+   switch (id)
+   {
+   case RETRO_MEMORY_SYSTEM_RAM:
+      return sizeof(printer.buffer);
+   case RETRO_MEMORY_VIDEO_RAM:
+      return sizeof(printer.strip);
+   default:
+      return 0;
+   }
 }
