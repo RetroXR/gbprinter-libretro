@@ -28,7 +28,6 @@
 
 #include <libretro.h>
 
-#include "link_interface.h"
 #include "printer.h"
 #include "sound.h"
 
@@ -41,10 +40,15 @@
 
 /* What gambatte's and mGBA's Game Boy drivers call it, and must: peers whose
  * protocol ids differ are never joined. */
-#define LINK_PROTOCOL "gb-sio"
+#define LINK_PROTOCOL RETRO_LINK_PROTOCOL_GB_SIO
 
 /* Twice the Game Boy's 4.194304 MHz, as both Game Boy drivers count. */
 #define LINK_CLOCK_RATE ((uint64_t)8388608)
+
+static const struct retro_link_port_info link_port_0 = {
+   0, LINK_PROTOCOL, "Link cable", LINK_CLOCK_RATE, 2, 0, 0
+};
+static const struct retro_link_port_info *const link_ports[] = { &link_port_0, NULL };
 
 /* One Game Boy video frame, 70224 cycles, in link ticks. The printer runs
  * exactly one per retro_run so that its frames are the Game Boy's: a netplay
@@ -100,19 +104,18 @@ typedef struct link_state
    uint64_t reannounce_until;
    uint64_t promised;        /* the furthest horizon published */
    uint32_t pending_count;
+   uint32_t peers;           /* machines on the wire, as this port last saw */
    uint8_t last_sb;
    uint8_t last_flags;
    uint8_t published;
-   uint8_t pad;
+   uint8_t self_id;          /* this port's index on the wire */
+   uint8_t pad[4];
    pending_msg pending[LINK_PENDING_MAX];
 } link_state;
 
 static struct retro_link_interface link_iface;
 static int link_have_iface;
 static retro_link_port_t *link_handle;
-static int link_anchored;
-static int link_self_id;
-static unsigned link_peers;
 static link_state wire;
 
 /* ------------------------------------------------------------------------ */
@@ -206,26 +209,19 @@ static void log_msg(enum retro_log_level level, const char *fmt, ...)
 /* Link                                                                      */
 /* ------------------------------------------------------------------------ */
 
-/* Rendezvous: publish where the printer stands and what it promises, and ask
- * to run to `request`. */
+/* Publish where the printer stands and what it promises, and ask to run to
+ * `request`. The promise is never lowered. */
 static uint64_t link_advance(uint64_t request, uint32_t *wake)
 {
    uint64_t safe = wire.now + LINK_HORIZON;
    if (safe > wire.promised)
       wire.promised = safe;
-   link_anchored = 1;
-   return link_iface.advance(link_handle, wire.now, safe, request, wake);
+   return link_iface.advance(link_handle, wire.now, wire.promised, request, wake);
 }
 
 static void link_send(uint64_t tick, uint8_t type, uint8_t sb, uint8_t flags)
 {
    uint8_t msg[LS_MSG_SIZE];
-
-   /* Nothing goes out before the first rendezvous: that is what anchors the
-    * origin the bus measures a tick from. See gambatte's LinkSerial::wire.
-    * Asking for where we already stand is granted at once. */
-   if (!link_anchored)
-      link_advance(wire.now, NULL);
 
    /* Never inside a promise already made: a peer may have run up to it. */
    if (tick < wire.promised)
@@ -233,10 +229,10 @@ static void link_send(uint64_t tick, uint8_t type, uint8_t sb, uint8_t flags)
 
    memset(msg, 0, sizeof(msg));
    msg[0] = type;
-   msg[1] = (uint8_t)link_self_id;
+   msg[1] = wire.self_id;
    msg[2] = sb;
    msg[3] = flags;
-   link_iface.send(link_handle, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
+   link_iface.send_msg(link_handle, tick, RETRO_LINK_BROADCAST, msg, sizeof(msg));
 }
 
 /* Say what is in the shift register: always armed, always the reply to the
@@ -247,7 +243,7 @@ static void link_publish(uint64_t at)
    uint8_t sb = gbp_reply(&printer);
    uint8_t flags = LS_FLAG_ARMED;
 
-   if (!link_handle || link_peers < 2)
+   if (!link_handle || wire.peers < 2)
       return;
    if (wire.published && wire.last_sb == sb && wire.last_flags == flags)
       return;
@@ -258,9 +254,11 @@ static void link_publish(uint64_t at)
    link_send(at + LINK_REPLY, LS_STATE, sb, flags);
 }
 
+/* Membership changes only at a frame edge, so this runs once a frame, after
+ * the frame-start advance. What it sees is kept in the savestate. */
 static void link_refresh_peers(void)
 {
-   unsigned was = link_peers;
+   uint32_t was = wire.peers;
    unsigned count = 0;
    int id;
 
@@ -268,39 +266,34 @@ static void link_refresh_peers(void)
       return;
 
    id = link_iface.peers(link_handle, &count);
-   if (id < 0)
-   {
-      link_self_id = 0;
-      link_peers = 0;
-   }
-   else if (count > 2)
+   if (id < 0 || count > 2)
    {
       /* A Game Boy cable joins two. Carrying a third machine's bytes would be a
        * transfer no real cable makes, so the printer goes quiet, exactly as the
        * Game Boy drivers do. */
-      link_self_id = 0;
-      link_peers = 0;
+      wire.self_id = 0;
+      wire.peers = 0;
    }
    else
    {
-      link_self_id = id;
-      link_peers = count;
+      wire.self_id = (uint8_t)id;
+      wire.peers = count;
    }
 
-   if (link_peers != was)
+   if (wire.peers != was)
    {
       /* A cable moved: forget anything in flight and say who we are again for a
-       * while, because a state sent while the other end was being re-seated is
-       * dropped on the way. A deadline on this machine's own clock, not "until
-       * answered", so two netplay peers decide the same. */
+       * while. A deadline on this machine's own clock, so every replay decides
+       * the same. */
       wire.pending_count = 0;
       wire.published = 0;
-      link_anchored = 0;
       wire.reannounce_until = wire.now + LINK_REANNOUNCE_GRAINS * LINK_GRAIN;
-      log_msg(RETRO_LOG_INFO, "%u machine(s) on the wire, this one is %d\n", link_peers, link_self_id);
+      log_msg(RETRO_LOG_INFO, "%u machine(s) on the wire, this one is %d\n", wire.peers, wire.self_id);
    }
 }
 
+/* Take every message the last grant made receivable. Each lands before that
+ * grant, and is applied at its landing tick by link_run_to. */
 static void link_pump(void)
 {
    uint8_t buf[64];
@@ -308,9 +301,18 @@ static void link_pump(void)
    unsigned from;
    size_t len = sizeof(buf);
 
-   while (link_iface.recv(link_handle, &tick, &from, buf, &len))
+   for (;;)
    {
-      if (len == LS_MSG_SIZE && buf[0] == LS_CLOCK)
+      if (!link_iface.recv_msg(link_handle, &tick, &from, buf, &len))
+      {
+         if (len == 0)
+            break;
+         /* Too long for any gb-sio message: throw it away. */
+         link_iface.recv_msg(link_handle, NULL, NULL, NULL, NULL);
+         len = sizeof(buf);
+         continue;
+      }
+      if (len == LS_MSG_SIZE && buf[0] == LS_CLOCK && wire.peers >= 2)
       {
          /* Only clocks matter: what the Game Boy holds in ITS register is read
           * by nobody here. */
@@ -330,9 +332,14 @@ static void link_pump(void)
    }
 }
 
-/* Run the printer to `tick`, taking every clock stamped at or before it at its
- * own tick. Each byte is handed to the printer, and the answer to the next one
- * is published a horizon after the clock that asked for it. */
+/* Run the printer to `tick`, taking every clock that lands at or before it at
+ * its own tick. Each byte is handed to the printer, and the answer to the next
+ * one is published a horizon after the clock that asked for it.
+ *
+ * A clock landing at t is received only once a grant passes t, and the promise
+ * that grant was asked under is at most the printer's tick then plus a horizon,
+ * which is no later than t + LINK_REPLY: the answer is never stamped inside a
+ * promise already made. */
 static void link_run_to(uint64_t tick, int feed)
 {
    while (wire.pending_count > 0 && wire.pending[0].tick <= tick)
@@ -345,7 +352,7 @@ static void link_run_to(uint64_t tick, int feed)
          wire.now = m.tick;
       gbp_run(&printer, wire.now, feed);
 
-      if (link_peers >= 2)
+      if (wire.peers >= 2)
       {
          gbp_receive(&printer, m.sb, wire.now);
          link_publish(wire.now);
@@ -357,6 +364,9 @@ static void link_run_to(uint64_t tick, int feed)
    gbp_run(&printer, wire.now, feed);
 }
 
+/* One retro_run: exactly FRAME_TICKS on the port's clock, attached or not.
+ * The frame-start advance comes before anything else on the port, and the
+ * frame-end publish (local = request = the frame's end) before returning. */
 static void link_frame(int feed)
 {
    uint64_t end = wire.now + FRAME_TICKS;
@@ -368,57 +378,34 @@ static void link_frame(int feed)
       return;
    }
 
+   link_advance(wire.now, NULL);
+   link_refresh_peers();
+   link_pump();
+
    while (wire.now < end)
    {
       uint64_t want;
       uint64_t grant;
-      uint32_t wake = RETRO_LINK_WAKE_NONE;
 
-      link_refresh_peers();
-
-      if (link_peers >= 2 && wire.now < wire.reannounce_until)
+      if (wire.peers >= 2 && wire.now < wire.reannounce_until)
          wire.published = 0;
       link_publish(wire.now);
 
+      /* Within the promise (now + LINK_HORIZON) and the frame's end. */
       want = wire.now + LINK_GRAIN;
       if (want > end)
          want = end;
 
-      grant = link_advance(want, &wake);
+      grant = link_advance(want, NULL);
       link_pump();
 
-      if (grant == RETRO_LINK_UNBOUNDED || grant > end)
-         grant = end;
-      /* Never stand still: a grant at where we already are is a wake-up, and
-       * asking again is how it is answered. */
-      if (grant <= wire.now)
-      {
-         link_run_to(wire.now, feed);
-         continue;
-      }
+      if (grant == RETRO_LINK_UNBOUNDED || grant > want)
+         grant = want;
       link_run_to(grant, feed);
    }
 
-   /* Say where this frame ended, before the frame ends. Asking for where we
-    * already stand is granted at once, so this never waits; what it does is
-    * move the printer's published horizon to the frame's edge plus one.
-    *
-    * Without it the last promise of the frame sits wherever the last grain fell,
-    * up to a grain short of the edge -- 140448 is not a multiple of 2048 -- and a
-    * Game Boy whose own last rendezvous falls in that gap asks for a horizon the
-    * printer never published until its NEXT frame starts. In free running that
-    * is a pause; in a netplay session that holds every core at one frame (a
-    * cable landing mid-game, NetplaySession._all_cores_at_link_boundary) it is a
-    * deadlock, because the printer's next frame never comes.
-    *
-    * That holds with gambatte, whose frames start where the printer's do on the
-    * bus. mGBA first calls in after a cable is made at its next timing event, up
-    * to a grain into its frame, so its frame edges can sit before the printer's;
-    * held at one frame WHILE cabled (a lead pulled mid-session), the printer can
-    * then wait on it for ever. Making that impossible needs a promise further
-    * ahead than a double-speed answer allows -- see LINK_HORIZON. */
-   if (link_anchored)
-      link_advance(wire.now, NULL);
+   link_advance(end, NULL);
+   link_pump();
 }
 
 static void link_attach(void)
@@ -431,12 +418,6 @@ static void link_attach(void)
       log_msg(RETRO_LOG_WARN, "the frontend refused link port 0\n");
       return;
    }
-   link_anchored = 0;
-   link_peers = 0;
-   link_self_id = 0;
-   wire.published = 0;
-   wire.pending_count = 0;
-   link_refresh_peers();
    log_msg(RETRO_LOG_INFO, "attached to %s\n", LINK_PROTOCOL);
 }
 
@@ -446,8 +427,6 @@ static void link_detach(void)
       return;
    link_iface.detach(link_handle);
    link_handle = NULL;
-   link_peers = 0;
-   link_anchored = 0;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -614,7 +593,10 @@ RETRO_API void retro_set_input_state(retro_input_state_t cb) { input_state_cb = 
 RETRO_API void retro_init(void)
 {
    memset(&link_iface, 0, sizeof(link_iface));
-   link_have_iface = environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link_iface);
+   link_iface.interface_version = RETRO_LINK_INTERFACE_VERSION;
+   link_iface.ports = link_ports;
+   link_have_iface = environ_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link_iface)
+      && link_iface.interface_version >= 1;
    if (!link_have_iface)
       log_msg(RETRO_LOG_WARN, "the frontend has no link bus; nothing can print\n");
    gbp_init(&printer);
@@ -622,7 +604,8 @@ RETRO_API void retro_init(void)
 
 RETRO_API void retro_deinit(void)
 {
-   link_detach();
+   /* retro_unload_game detached the port: no link call is made here. */
+   link_handle = NULL;
 }
 
 RETRO_API void retro_get_system_info(struct retro_system_info *info)
@@ -785,8 +768,6 @@ RETRO_API bool retro_unserialize(const void *data, size_t size)
    wire = s->wire;
    sound = s->sound;
    printer = s->printer;
-   /* The other end has been told nothing about this state yet. */
-   wire.published = 0;
    sent_any = 0;
    win_any = 0;
    return true;

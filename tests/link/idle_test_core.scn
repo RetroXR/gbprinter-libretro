@@ -1,0 +1,33 @@
+# Two printers, each cabled to RetroArch's link test core on the gb-sio wire
+# (8388608 Hz, a Game Boy frame of 140448 ticks), in the link harness. The test
+# core sends seeded payloads the printer reads as noise or ignores, and the
+# printers announce themselves. A save, a cable pulled and plugged back, a
+# reset of each kind. No checkpoint: an idle printer dupes its frames.
+#
+#   make -C ~/ra/samples/link/harness proof BUILD_DIR=/tmp/lh-gbp \
+#      PROOF=$PWD/tests/link/idle_test_core.scn \
+#      BIND='test=/abs/link_test_libretro.so gbprinter=/abs/gbprinter_libretro.so'
+console 0 core=test
+console 1 core=gbprinter
+console 2 core=test
+console 3 core=gbprinter
+option 0 link_test_protocol_0 gb-sio
+option 0 link_test_rate_0 8388608
+option 0 link_test_fps 8388608/140448
+option 0 link_test_lookahead_0 1
+option 2 link_test_protocol_0 gb-sio
+option 2 link_test_rate_0 8388608
+option 2 link_test_fps 8388608/140448
+option 2 link_test_lookahead_0 2
+option 2 link_test_seed 7
+0 cable 0:0 1:0
+0 cable 2:0 3:0
+120 save mid
+200 uncable 1:0
+230 cable 0:0 1:0
+260 reset 1
+290 reset 0
+300 uncable 3:0
+301 cable 2:0 3:0
+330 reset 3
+400 end

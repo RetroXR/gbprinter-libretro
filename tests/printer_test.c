@@ -429,18 +429,28 @@ static bool RETRO_CALLCONV mock_send(retro_link_port_t *h, uint64_t tick, unsign
    }
    return true;
 }
-/* The Game Boy's messages are delivered once the printer's clock is within a
- * horizon of them -- the earliest the real bus could hand them over. */
+/* The Game Boy's messages are delivered once the printer's grant has passed
+ * them, as link interface v1 hands them over: landing < grant. */
 static uint64_t mock_now;
 static bool RETRO_CALLCONV mock_recv(retro_link_port_t *h, uint64_t *tick, unsigned *from, void *buf, size_t *len)
 {
    (void)h;
-   if (mock_in_next >= mock_in_n || mock_in[mock_in_next].tick > mock_now + 2048)
+   if (mock_in_next >= mock_in_n || mock_in[mock_in_next].tick >= mock_now)
+   {
+      if (len)
+         *len = 0;
       return false;
-   *tick = mock_in[mock_in_next].tick;
-   *from = 0;
-   memcpy(buf, mock_in[mock_in_next].buf, 8);
-   *len = 8;
+   }
+   if (tick)
+      *tick = mock_in[mock_in_next].tick;
+   if (from)
+      *from = 0;
+   if (buf)
+   {
+      CHECK(len && *len >= 8, "recv with too small a buffer");
+      memcpy(buf, mock_in[mock_in_next].buf, 8);
+      *len = 8;
+   }
    mock_in_next++;
    return true;
 }
@@ -452,8 +462,25 @@ static uint64_t RETRO_CALLCONV mock_advance(retro_link_port_t *h, uint64_t local
       mock_published_safe = safe;
    if (wake)
       *wake = 0;
+   CHECK(req <= safe && req <= (mock_published_safe > safe ? mock_published_safe : safe),
+         "request %llu past the promise", (unsigned long long)req);
    mock_now = req > local ? req : local;
    return mock_now;
+}
+static void RETRO_CALLCONV mock_advance_multi(struct retro_link_wait *const *w, unsigned n)
+{
+   unsigned i;
+   for (i = 0; i < n; i++)
+      w[i]->grant = mock_advance(w[i]->handle, w[i]->local_tick, w[i]->safe_tick, w[i]->request_tick, NULL);
+}
+static const void *RETRO_CALLCONV mock_peek(retro_link_port_t *h, uint64_t *tick, unsigned *from, size_t *len)
+{
+   (void)h;
+   (void)tick;
+   (void)from;
+   if (len)
+      *len = 0;
+   return NULL;
 }
 
 /* OPT_FRAMES as the frontend has it (NULL: never set), and whether it changed. */
@@ -467,12 +494,17 @@ static bool RETRO_CALLCONV mock_environ(unsigned cmd, void *data)
    case RETRO_ENVIRONMENT_GET_LINK_INTERFACE:
    {
       struct retro_link_interface *i = (struct retro_link_interface *)data;
+      CHECK(i->interface_version == RETRO_LINK_INTERFACE_VERSION && i->ports && i->ports[0]
+            && !i->ports[1] && i->ports[0]->clock_rate == 8388608 && i->ports[0]->max_ports == 2,
+            "link interface asked for badly");
       i->attach = mock_attach;
       i->detach = mock_detach;
       i->peers = mock_peers_fn;
-      i->send = mock_send;
-      i->recv = mock_recv;
+      i->send_msg = mock_send;
+      i->recv_msg = mock_recv;
       i->advance = mock_advance;
+      i->advance_multi = mock_advance_multi;
+      i->peek = mock_peek;
       return true;
    }
    case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
@@ -599,6 +631,7 @@ static void test_core_on_the_wire(uint64_t spacing)
    unsigned bx = 0, by = 0;
 
    mock_out_n = mock_in_n = mock_in_next = 0;
+   mock_now = 0;
    mock_published_safe = 0;
    mock_bad_stamp = 0;
    mock_peers = 2;
@@ -844,6 +877,7 @@ static void test_core_window_frames(void)
    void *state;
 
    mock_out_n = mock_in_n = mock_in_next = 0;
+   mock_now = 0;
    mock_peers = 2;
    pad_a = pad_b = pad_lx = pad_ly = 0;
    memset(room_has, 0, sizeof(room_has));

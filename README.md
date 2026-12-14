@@ -3,8 +3,7 @@
 A Game Boy Printer (MGB-007) as a libretro core, for [retroXR](https://github.com/RetroXR).
 
 There is no CPU here and no game. The printer joins the frontend-hosted link bus
-(`RETRO_ENVIRONMENT_GET_LINK_INTERFACE`, environment 94, proposed upstream in
-libretro/RetroArch#19454) on the `gb-sio` wire that the retroXR builds of
+(`RETRO_ENVIRONMENT_GET_LINK_INTERFACE`, environment 109, link interface v1) on the `gb-sio` wire that the retroXR builds of
 **gambatte** and **mGBA** already speak. A Game Boy cabled to it prints exactly as
 it would to the real printer; neither Game Boy core knows the far end is not
 another Game Boy.
@@ -48,6 +47,5 @@ Android: add `-DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake
 
 ## License
 
-MIT. `include/libretro.h` is the libretro API header under its own MIT-style
-notice; `src/link_interface.h` is kept byte-identical (bar its include guard) to
-the copies in libretro-godot, gambatte and mGBA.
+MIT. `include/libretro.h` is upstream's libretro API header, verbatim, under its
+own MIT-style notice.
