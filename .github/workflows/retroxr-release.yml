@@ -4,6 +4,7 @@
 #   Windows  gbprinter_libretro.dll.zip            containing gbprinter_libretro.dll
 #   Android  gbprinter_libretro_android.so.zip     containing gbprinter_libretro_android.so
 #   Linux    gbprinter_libretro.so.zip             containing gbprinter_libretro.so
+#   Linux arm64 gbprinter_libretro_arm64.so.zip       containing gbprinter_libretro.so
 #   macOS    gbprinter_libretro_<arch>.dylib.zip   containing gbprinter_libretro.dylib
 #
 # The asset names are the contract with core_sources.gd; a mismatch fails
@@ -95,8 +96,16 @@ jobs:
           if-no-files-found: error
 
   linux:
-    name: Linux x86_64
-    runs-on: ubuntu-22.04
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    # arm64 on GitHub's native arm64 runner (no cross compile): the same build,
+    # published beside the x86_64 one with an _arm64 suffix. The x86_64 asset
+    # keeps its old name, which retroXR builds already out there download.
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-22.04, suffix: '' }
+          - { arch: arm64, runner: ubuntu-22.04-arm, suffix: _arm64 }
     steps:
       - uses: actions/checkout@v6
         with:
@@ -112,13 +121,13 @@ jobs:
         run: |
           mkdir -p stage
           cp build/gbprinter_libretro.so stage/
-          (cd stage && zip -q -X ../gbprinter_libretro.so.zip gbprinter_libretro.so)
-          ls -lh gbprinter_libretro.so.zip
+          (cd stage && zip -q -X ../gbprinter_libretro${{ matrix.suffix }}.so.zip gbprinter_libretro.so)
+          ls -lh gbprinter_libretro${{ matrix.suffix }}.so.zip
 
       - uses: actions/upload-artifact@v4
         with:
-          name: linux
-          path: gbprinter_libretro.so.zip
+          name: linux${{ matrix.suffix }}
+          path: gbprinter_libretro${{ matrix.suffix }}.so.zip
           if-no-files-found: error
 
   macos:
@@ -180,7 +189,7 @@ jobs:
           cat > notes.md <<EOF
           Game Boy Printer libretro core built for retroXR, from \`$GITHUB_SHA\`.
 
-          Windows x86_64, Android arm64-v8a, Linux x86_64 and macOS arm64 and
+          Windows x86_64, Android arm64-v8a, Linux x86_64 and arm64, and macOS arm64 and
           x86_64. The source for these binaries is this tag.
 
           A printer on the far end of the \`gb-sio\` link wire that the
@@ -197,6 +206,7 @@ jobs:
             dist/gbprinter_libretro.dll.zip \
             dist/gbprinter_libretro_android.so.zip \
             dist/gbprinter_libretro.so.zip \
+            dist/gbprinter_libretro_arm64.so.zip \
             dist/gbprinter_libretro_arm64.dylib.zip \
             dist/gbprinter_libretro_x86_64.dylib.zip \
             --repo "$GITHUB_REPOSITORY" --clobber
